@@ -16,7 +16,7 @@ MODELDIR=$4
 
 for SEED in 1 2 3
 do
-    CUDA_VISIBLE_DEVICES=3 python train.py \
+    CUDA_VISIBLE_DEVICES=0 python train.py \
     --root ${DATA} \
     --seed ${SEED} \
     --trainer ${TRAINER} \
