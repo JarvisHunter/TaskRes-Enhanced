@@ -87,6 +87,43 @@ class TextEncoder(nn.Module):
 
         return x
 
+def uncertainty(logits, type, power):
+    softmax_fun = nn.Softmax(dim=-1)
+    logits = softmax_fun(logits)
+    if type == 'entropy':
+        entropy = -torch.sum(logits * torch.log2(logits), dim=-1, keepdim=True) / torch.log2(torch.tensor(logits.shape[-1]).float())
+        return (entropy * power).exp()
+    elif type == 'energy':
+        max_values = logits.max(dim=-1, keepdim=True).values
+        logits = logits - max_values
+        tau = 2
+        energy = tau * (torch.log(torch.sum(torch.exp(logits / tau), dim=-1, keepdim=True)) + max_values)
+        return 1.0 / (energy ** power)
+    elif type == 'max':
+        max_values = logits.max(dim=-1, keepdim=True).values
+        return 1.0 / (max_values ** power)
+    elif type == 'max-min':
+        diff = logits.max(dim=-1, keepdim=True).values - logits.min(dim=-1, keepdim=True).values
+        return 1.0 / diff ** power
+    elif type == 'var':
+        variance = torch.std(logits, dim=-1, keepdim=True)
+        return variance
+    elif type == 'top5':
+        top5 = logits.topk(5, dim=-1).values
+        confidence = (top5[:, 0] - top5[:, -1]).unsqueeze(-1)
+        return 1.0 / (confidence ** power)
+    elif type == 'moment':
+        mu = torch.mean(logits, dim=-1, keepdim=True)
+        sigma = torch.std(logits, dim=-1, keepdim=True)
+        normalized_logits = (logits - mu) / sigma
+        moment_4 = torch.mean(normalized_logits ** 4, dim=-1, keepdim=True)
+        return 1 / ((moment_4 / 250) ** power)
+    elif type == 'none':
+        return torch.tensor(1.0)
+    else:
+        raise RuntimeError('Invalid uncertainty type: {}'.format(type))
+
+
 # TaskRes(-Text)
 class TaskResLearner(nn.Module):
     def __init__(self, cfg, classnames, clip_model, base_text_features):
@@ -97,8 +134,10 @@ class TaskResLearner(nn.Module):
         self.register_buffer("base_text_features", base_text_features)
         self.text_feature_residuals = nn.Parameter(torch.zeros_like(base_text_features))
 
-    def forward(self):
-        return self.base_text_features + self.alpha * self.text_feature_residuals   # t + a * x
+    def forward(self, scale=1.0):
+        if isinstance(scale, torch.Tensor):
+            scale = scale.unsqueeze(-1).to(self.base_text_features.dtype)
+        return self.base_text_features + (self.alpha * scale) * self.text_feature_residuals   # t + a * scale * x
 
 # # TaskRes-Image
 # class TaskResLearner(nn.Module):
@@ -194,6 +233,9 @@ class CustomCLIP(nn.Module):
                 cfg, classnames, clip_model, text_encoder, cfg.TRAINER.TaskRes.ENHANCED_BASE)
 
         self.prompt_learner = TaskResLearner(cfg, classnames, clip_model, base_text_features)
+        self.uncertainty_type = getattr(cfg.TRAINER.TaskRes, 'UNCERTAINTY_TYPE', 'moment')
+        self.uncertainty_power = getattr(cfg.TRAINER.TaskRes, 'UNCERTAINTY_POWER', 0.4)
+        print(f">> Uncertainty type: {self.uncertainty_type}, power: {self.uncertainty_power}")
 
     def forward(self, image):
         try:
@@ -201,18 +243,30 @@ class CustomCLIP(nn.Module):
         except:
             image_features = self.image_encoder(image.float())
 
-        # TaskRes-Text
-        text_features = self.prompt_learner()
+        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+        logit_scale = self.logit_scale.exp()
+
+        # Compute base logits (no residual) to derive uncertainty scale
+        with torch.no_grad():
+            base_text_features = self.prompt_learner.base_text_features
+            base_text_features_norm = base_text_features / base_text_features.norm(dim=-1, keepdim=True)
+            logits_base = (logit_scale * image_features @ base_text_features_norm.t()).float()
+            scale = uncertainty(logits_base, self.uncertainty_type, self.uncertainty_power)
+
+        # TaskRes-Text: residual is weighted by uncertainty-derived scale
+        text_features = self.prompt_learner(scale)
 
         # # TaskRes-Image
         # text_features, image_res = self.prompt_learner()
         # image_features += image_res
 
-        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-
-        logit_scale = self.logit_scale.exp()
-        logits = logit_scale * image_features @ text_features.t()
+        
+        if text_features.dim() == 3:
+            # text_features is [batch_size, num_classes, feature_dim]
+            logits = logit_scale * (image_features.unsqueeze(1) * text_features).sum(dim=-1)
+        else:
+            logits = logit_scale * image_features @ text_features.t()
 
         return logits
 
