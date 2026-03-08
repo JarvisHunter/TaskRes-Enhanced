@@ -124,6 +124,23 @@ def uncertainty(logits, type, power):
         raise RuntimeError('Invalid uncertainty type: {}'.format(type))
 
 
+# MetaNet to extract instance bias
+class MetaNet(nn.Module):
+    def __init__(self, in_features, hidden_features, out_features):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_features, hidden_features),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_features, out_features)
+        )
+        # Initialize the final layer to near-zero so it starts unbiased
+        nn.init.constant_(self.net[2].weight, 0.0)
+        nn.init.constant_(self.net[-1].bias, 0.0)
+
+    def forward(self, x):
+        return self.net(x)
+
+
 # TaskRes(-Text)
 class TaskResLearner(nn.Module):
     def __init__(self, cfg, classnames, clip_model, base_text_features):
@@ -237,13 +254,23 @@ class CustomCLIP(nn.Module):
         self.uncertainty_power = getattr(cfg.TRAINER.TaskRes, 'UNCERTAINTY_POWER', 0.4)
         print(f">> Uncertainty type: {self.uncertainty_type}, power: {self.uncertainty_power}")
 
+        # MetaNet hyperparams
+        self.beta = getattr(cfg.TRAINER.TaskRes, 'BETA', 0.5)
+        print(f">> MetaNet instance bias scale (beta): {self.beta}")
+        
+        # MetaNet takes image features (e.g., 512) and outputs instance bias per class
+        embed_dim = clip_model.visual.output_dim
+        num_classes = len(classnames)
+        self.meta_net = MetaNet(embed_dim, embed_dim // 4, num_classes).to(self.dtype)
+
+
     def forward(self, image):
         try:
-            image_features = self.image_encoder(image.type(self.dtype))
+            image_features_raw = self.image_encoder(image.type(self.dtype))
         except:
-            image_features = self.image_encoder(image.float())
+            image_features_raw = self.image_encoder(image.float())
 
-        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+        image_features = image_features_raw / image_features_raw.norm(dim=-1, keepdim=True)
         logit_scale = self.logit_scale.exp()
 
         # Compute base logits (no residual) to derive uncertainty scale
@@ -267,6 +294,20 @@ class CustomCLIP(nn.Module):
             logits = logit_scale * (image_features.unsqueeze(1) * text_features).sum(dim=-1)
         else:
             logits = logit_scale * image_features @ text_features.t()
+
+        # Add MetaNet instance bias
+        # MetaNet works on unnormalized image features to capture full magnitude/instance context
+        # (Though using normalized `image_features` is also reasonable; we use unnormalized `image_features_raw` here)
+        instance_bias = self.meta_net(image_features_raw)  # [batch_size, num_classes]
+        
+        # Scale the instance bias by beta and the uncertainty scale
+        if isinstance(scale, torch.Tensor):
+            scale_bias = scale.to(instance_bias.dtype)
+        else:
+            scale_bias = scale
+            
+        instance_bias = instance_bias * (self.beta * scale_bias)
+        logits = logits + instance_bias
 
         return logits
 
@@ -297,20 +338,26 @@ class TaskRes(TrainerX):
 
         print("Turning off gradients in both the image and the text encoder")
         for name, param in self.model.named_parameters():
-            if "prompt_learner" not in name:
+            if "prompt_learner" not in name and "meta_net" not in name:
                 param.requires_grad_(False)
             else:
-                print(name)
+                print("Trainable:", name)
 
         if cfg.MODEL.INIT_WEIGHTS:
             load_pretrained_weights(self.model.prompt_learner, cfg.MODEL.INIT_WEIGHTS)
 
         self.model.to(self.device)
         self.model = self.model.float()
-        # NOTE: only give prompt_learner to the optimizer
-        self.optim = build_optimizer(self.model.prompt_learner, cfg.OPTIM)
+        
+        # Give both prompt_learner and meta_net to the optimizer
+        trainable_params = [
+            {"params": self.model.prompt_learner.parameters()},
+            {"params": self.model.meta_net.parameters()}
+        ]
+        self.optim = build_optimizer(self.model, cfg.OPTIM) # Note: build_optimizer in Dassl takes the model, but usually filters by requires_grad
         self.sched = build_lr_scheduler(self.optim, cfg.OPTIM)
         self.register_model("prompt_learner", self.model.prompt_learner, self.optim, self.sched)
+        self.register_model("meta_net", self.model.meta_net, self.optim, self.sched)
 
         self.scaler = GradScaler() if cfg.TRAINER.TaskRes.PREC == "amp" else None
 
