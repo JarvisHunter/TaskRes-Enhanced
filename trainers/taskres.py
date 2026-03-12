@@ -95,10 +95,19 @@ class TaskResLearner(nn.Module):
         self.alpha = cfg.TRAINER.TaskRes.RESIDUAL_SCALE
         print(">> DCT scale factor: ", self.alpha)
         self.register_buffer("base_text_features", base_text_features)
+        feat_dim = base_text_features.size(-1)
         self.text_feature_residuals = nn.Parameter(torch.zeros_like(base_text_features))
+        # Linear probe applied to residuals before addition; also used for auxiliary loss
+        self.linear_probe = nn.Linear(feat_dim, feat_dim, bias=False)
+        nn.init.eye_(self.linear_probe.weight)  # identity init so training starts stable
+        print(">> Linear probe layer initialised (feat_dim={}).".format(feat_dim))
 
     def forward(self):
-        return self.base_text_features + self.alpha * self.text_feature_residuals   # t + a * x
+        # Pass raw residuals through the linear probe
+        probe_out = self.linear_probe(self.text_feature_residuals)  # (n_cls, feat_dim)
+        # Final text features: base + scaled probed residuals
+        text_features = self.base_text_features + self.alpha * probe_out
+        return text_features, probe_out
 
 # # TaskRes-Image
 # class TaskResLearner(nn.Module):
@@ -201,12 +210,8 @@ class CustomCLIP(nn.Module):
         except:
             image_features = self.image_encoder(image.float())
 
-        # TaskRes-Text
-        text_features = self.prompt_learner()
-
-        # # TaskRes-Image
-        # text_features, image_res = self.prompt_learner()
-        # image_features += image_res
+        # TaskRes-Text with linear probe
+        text_features, probe_out = self.prompt_learner()
 
         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
@@ -214,7 +219,11 @@ class CustomCLIP(nn.Module):
         logit_scale = self.logit_scale.exp()
         logits = logit_scale * image_features @ text_features.t()
 
-        return logits
+        # Auxiliary logits: image features vs. probe-transformed (but NOT base) residuals
+        probe_out_norm = probe_out / (probe_out.norm(dim=-1, keepdim=True) + 1e-6)
+        aux_logits = logit_scale * image_features @ probe_out_norm.t()
+
+        return logits, aux_logits
 
 @TRAINER_REGISTRY.register()
 class TaskRes(TrainerX):
@@ -269,23 +278,30 @@ class TaskRes(TrainerX):
 
     def forward_backward(self, batch):
         image, label = self.parse_batch_train(batch)
-        
+
+        aux_weight = self.cfg.TRAINER.TaskRes.get("AUX_LOSS_WEIGHT", 0.5)
         prec = self.cfg.TRAINER.TaskRes.PREC
         if prec == "amp":
             with autocast():
-                output = self.model(image)
-                loss = F.cross_entropy(output, label)
+                output, aux_output = self.model(image)
+                main_loss = F.cross_entropy(output, label)
+                aux_loss = F.cross_entropy(aux_output, label)
+                loss = main_loss + aux_weight * aux_loss
             self.optim.zero_grad()
             self.scaler.scale(loss).backward()
             self.scaler.step(self.optim)
             self.scaler.update()
         else:
-            output = self.model(image)
-            loss = F.cross_entropy(output, label)
+            output, aux_output = self.model(image)
+            main_loss = F.cross_entropy(output, label)
+            aux_loss = F.cross_entropy(aux_output, label)
+            loss = main_loss + aux_weight * aux_loss
             self.model_backward_and_update(loss)
 
         loss_summary = {
             "loss": loss.item(),
+            "main_loss": main_loss.item(),
+            "aux_loss": aux_loss.item(),
             "acc": compute_accuracy(output, label)[0].item(),
         }
 
