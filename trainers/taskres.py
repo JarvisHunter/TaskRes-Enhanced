@@ -128,14 +128,16 @@ def uncertainty(logits, type, power):
 class MetaNet(nn.Module):
     def __init__(self, in_features, hidden_features, out_features):
         super().__init__()
+        # LayerNorm on input reduces sensitivity to raw feature magnitude variance
         self.net = nn.Sequential(
+            nn.LayerNorm(in_features),
             nn.Linear(in_features, hidden_features),
             nn.ReLU(inplace=True),
             nn.Linear(hidden_features, out_features)
         )
-        # Initialize the final layer to near-zero so it starts unbiased
-        nn.init.constant_(self.net[2].weight, 0.0)
-        nn.init.constant_(self.net[-1].bias, 0.0)
+        # Initialize the final linear layer to near-zero so it starts unbiased
+        nn.init.constant_(self.net[3].weight, 0.0)
+        nn.init.constant_(self.net[3].bias, 0.0)
 
     def forward(self, x):
         return self.net(x)
@@ -257,6 +259,10 @@ class CustomCLIP(nn.Module):
         # MetaNet hyperparams
         self.beta = getattr(cfg.TRAINER.TaskRes, 'BETA', 0.5)
         print(f">> MetaNet instance bias scale (beta): {self.beta}")
+
+        # Decoupled learnable gate for instance bias — independent from uncertainty scale.
+        # Initialized to 0 so the gate starts at sigmoid(0)=0.5, a neutral non-zero start.
+        self.meta_net_gate = nn.Parameter(torch.zeros(1))
         
         # MetaNet takes image features (e.g., 512) and outputs instance bias per class
         embed_dim = clip_model.visual.output_dim
@@ -296,17 +302,18 @@ class CustomCLIP(nn.Module):
             logits = logit_scale * image_features @ text_features.t()
 
         # Add MetaNet instance bias
-        # MetaNet works on unnormalized image features to capture full magnitude/instance context
-        # (Though using normalized `image_features` is also reasonable; we use unnormalized `image_features_raw` here)
+        # MetaNet input: LayerNorm inside MetaNet handles scale — raw features preserve magnitude context
         instance_bias = self.meta_net(image_features_raw)  # [batch_size, num_classes]
-        
-        # Scale the instance bias by beta and the uncertainty scale
+
+        # Soft/hybrid gate: uncertainty nudges the gate via log(scale), but doesn't dominate.
+        # meta_net_gate (learned baseline) + log(scale) (per-image uncertainty signal).
+        # Clamped to [-3, 3] to guard against log instability when scale → 0 or → ∞.
         if isinstance(scale, torch.Tensor):
-            scale_bias = scale.to(instance_bias.dtype)
+            log_scale = scale.to(instance_bias.dtype).log().clamp(-3, 3)  # [B, 1]
         else:
-            scale_bias = scale
-            
-        instance_bias = instance_bias * (self.beta * scale_bias)
+            log_scale = torch.tensor(0.0, device=instance_bias.device, dtype=instance_bias.dtype)
+        instance_gate = torch.sigmoid(self.meta_net_gate + log_scale)  # [B, 1] broadcast
+        instance_bias = instance_bias * (self.beta * instance_gate)
         logits = logits + instance_bias
 
         return logits
@@ -338,7 +345,7 @@ class TaskRes(TrainerX):
 
         print("Turning off gradients in both the image and the text encoder")
         for name, param in self.model.named_parameters():
-            if "prompt_learner" not in name and "meta_net" not in name:
+            if "prompt_learner" not in name and "meta_net" not in name and "meta_net_gate" not in name:
                 param.requires_grad_(False)
             else:
                 print("Trainable:", name)
@@ -348,13 +355,20 @@ class TaskRes(TrainerX):
 
         self.model.to(self.device)
         self.model = self.model.float()
-        
-        # Give both prompt_learner and meta_net to the optimizer
-        trainable_params = [
-            {"params": self.model.prompt_learner.parameters()},
-            {"params": self.model.meta_net.parameters()}
+
+        # Separate learning rates: MetaNet and its gate train faster than the text residuals.
+        # meta_net_lr_multiplier can be tuned; 5x is a reasonable starting point.
+        base_lr = cfg.OPTIM.LR
+        meta_lr_mult = getattr(cfg.TRAINER.TaskRes, 'META_LR_MULT', 5.0)
+        meta_net_params = (
+            list(self.model.meta_net.parameters()) +
+            [self.model.meta_net_gate]
+        )
+        param_groups = [
+            {"params": self.model.prompt_learner.parameters(), "lr": base_lr},
+            {"params": meta_net_params,                         "lr": base_lr * meta_lr_mult},
         ]
-        self.optim = build_optimizer(self.model, cfg.OPTIM) # Note: build_optimizer in Dassl takes the model, but usually filters by requires_grad
+        self.optim = torch.optim.Adam(param_groups, weight_decay=cfg.OPTIM.WEIGHT_DECAY)
         self.sched = build_lr_scheduler(self.optim, cfg.OPTIM)
         self.register_model("prompt_learner", self.model.prompt_learner, self.optim, self.sched)
         self.register_model("meta_net", self.model.meta_net, self.optim, self.sched)
@@ -370,12 +384,25 @@ class TaskRes(TrainerX):
 
     def forward_backward(self, batch):
         image, label = self.parse_batch_train(batch)
-        
+
+        # L2 regularization weight on MetaNet outputs — prevents overfitting in few-shot regimes.
+        # Keep small: 1e-4 default, can be tuned via cfg.TRAINER.TaskRes.META_REG
+        meta_reg = getattr(self.cfg.TRAINER.TaskRes, 'META_REG', 1e-4)
+
         prec = self.cfg.TRAINER.TaskRes.PREC
         if prec == "amp":
             with autocast():
                 output = self.model(image)
                 loss = F.cross_entropy(output, label)
+                # Compute MetaNet L2 reg outside autocast for numerical stability
+            with torch.no_grad():
+                try:
+                    img_raw = self.model.module.model.image_encoder(image.float())
+                except AttributeError:
+                    img_raw = self.model.image_encoder(image.float())
+            meta_out = self.model.meta_net(img_raw) if not hasattr(self.model, 'module') \
+                else self.model.module.meta_net(img_raw)
+            loss = loss + meta_reg * meta_out.pow(2).mean()
             self.optim.zero_grad()
             self.scaler.scale(loss).backward()
             self.scaler.step(self.optim)
@@ -383,6 +410,14 @@ class TaskRes(TrainerX):
         else:
             output = self.model(image)
             loss = F.cross_entropy(output, label)
+            # L2 regularization: penalize large MetaNet outputs to avoid few-shot overfitting
+            meta_model = self.model.module if hasattr(self.model, 'module') else self.model
+            try:
+                img_raw = meta_model.image_encoder(image.type(meta_model.dtype))
+            except Exception:
+                img_raw = meta_model.image_encoder(image.float())
+            meta_out = meta_model.meta_net(img_raw)
+            loss = loss + meta_reg * meta_out.pow(2).mean()
             self.model_backward_and_update(loss)
 
         loss_summary = {
