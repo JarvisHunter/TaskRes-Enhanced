@@ -95,6 +95,8 @@ def extend_cfg(cfg):
     cfg.TRAINER.TaskRes.CLASS_TOKEN_POSITION = "end"  # 'middle' or 'end' or 'front'
     cfg.TRAINER.TaskRes.RESIDUAL_SCALE = 1.0
     cfg.TRAINER.TaskRes.ENHANCED_BASE = args.enhanced_base
+    cfg.TRAINER.TaskRes.STAGE1_EPOCHS = 200  # epochs for Stage 1 (residual only)
+    cfg.TRAINER.TaskRes.STAGE2_EPOCHS = 20   # epochs for Stage 2 (with MetaNet)
 
     cfg.TRAINER.COCOOP = CN()
     cfg.TRAINER.COCOOP.N_CTX = 16  # number of context vectors
