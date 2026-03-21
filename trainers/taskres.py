@@ -447,15 +447,26 @@ class TaskRes(TrainerX):
         """Two-stage training: Stage 1 (residual only) then Stage 2 (with MetaNet)."""
         # ---- Stage 1: task residuals only ----
         self._set_stage(1)
+        self.start_epoch = 0
         self.max_epoch = self.stage1_epochs
-        super().train()
-
+        self.before_train()
+        for self.epoch in range(self.start_epoch, self.max_epoch):
+            self.before_epoch()
+            self.run_epoch()
+            self.after_epoch()
+            
+        print("Finish Stage 1")
         # ---- Stage 2: enable MetaNet ----
         self._set_stage(2)
         # Reset epoch counter and run for stage2_epochs more epochs
         self.start_epoch = 0
         self.max_epoch = self.stage2_epochs
-        super().train()
+        for self.epoch in range(self.start_epoch, self.max_epoch):
+            self.before_epoch()
+            self.run_epoch()
+            self.after_epoch()
+            
+        self.after_train() 
 
     def forward_backward(self, batch):
         image, label = self.parse_batch_train(batch)
